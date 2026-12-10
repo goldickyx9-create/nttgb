@@ -1,0 +1,370 @@
+"""SQLite storage. One file, everything about accounts lives here."""
+import json
+import secrets
+import time
+
+import aiosqlite
+
+from .config import (BETA_GRANT_DAYS, CODE_TTL_SECONDS, DB_PATH, FOREVER, OWNER_IDS, SESSION_TIMEOUT)
+
+ROLE_USER, ROLE_ADMIN, ROLE_OWNER = 0, 1, 2
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users (
+    telegram_id INTEGER PRIMARY KEY,
+    nick        TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    lang        TEXT NOT NULL DEFAULT 'en',
+    beta_until  INTEGER,
+    created_at  INTEGER NOT NULL,
+    role        INTEGER NOT NULL DEFAULT 0,
+    banned_until INTEGER
+);
+CREATE TABLE IF NOT EXISTS login_codes (
+    code        TEXT PRIMARY KEY,
+    created_at  INTEGER NOT NULL,
+    expires_at  INTEGER NOT NULL,
+    telegram_id INTEGER,
+    token       TEXT,
+    delivered   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token       TEXT PRIMARY KEY,
+    telegram_id INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    last_seen   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS friends (
+    user_id     INTEGER NOT NULL,
+    friend_id   INTEGER NOT NULL,
+    PRIMARY KEY (user_id, friend_id)
+);
+CREATE TABLE IF NOT EXISTS friend_requests (
+    from_id     INTEGER NOT NULL,
+    to_id       INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    PRIMARY KEY (from_id, to_id)
+);
+CREATE TABLE IF NOT EXISTS cloud_configs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    scope       TEXT NOT NULL,            -- 'all' | 'beta' | 'user'
+    target_id   INTEGER,                  -- telegram id for scope 'user'
+    data        TEXT NOT NULL,            -- the config json
+    uploaded_by INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS purchases (
+    telegram_id INTEGER NOT NULL,
+    item        TEXT NOT NULL,
+    bought_at   INTEGER NOT NULL,
+    PRIMARY KEY (telegram_id, item)
+);
+"""
+
+
+async def _add_column(db, table: str, col: str, ddl: str) -> None:
+    cur = await db.execute(f"PRAGMA table_info({table})")
+    if col not in [r[1] for r in await cur.fetchall()]:
+        await db.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+
+
+async def init() -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.executescript(SCHEMA)
+        # databases created by the first version get the new columns
+        await _add_column(db, "users", "role", "INTEGER NOT NULL DEFAULT 0")
+        await _add_column(db, "users", "banned_until", "INTEGER")
+        await _add_column(db, "sessions", "last_seen", "INTEGER NOT NULL DEFAULT 0")
+        for oid in OWNER_IDS:
+            await db.execute("UPDATE users SET role = ?, beta_until = ?, banned_until = NULL WHERE telegram_id = ?",
+                             (ROLE_OWNER, FOREVER, oid))
+        await db.commit()
+
+
+def _now() -> int:
+    return int(time.time())
+
+
+# ---------------------------------------------------------------- users
+
+async def get_user(telegram_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
+        return await cur.fetchone()
+
+
+async def get_user_by_nick(nick: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE nick = ?", (nick,))
+        return await cur.fetchone()
+
+
+async def nick_taken(nick: str) -> bool:
+    return await get_user_by_nick(nick) is not None
+
+
+async def create_user(telegram_id: int, nick: str, lang: str) -> bool:
+    owner = telegram_id in OWNER_IDS
+    try:
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                "INSERT INTO users (telegram_id, nick, lang, created_at, role, beta_until) VALUES (?, ?, ?, ?, ?, ?)",
+                (telegram_id, nick, lang, _now(), ROLE_OWNER if owner else ROLE_USER, FOREVER if owner else None))
+            await db.commit()
+        return True
+    except aiosqlite.IntegrityError:
+        return False
+
+
+def is_banned(row) -> bool:
+    return bool(row and row["banned_until"] and row["banned_until"] > time.time())
+
+
+def beta_active(row) -> bool:
+    return bool(row and row["beta_until"] and row["beta_until"] > time.time())
+
+
+async def list_users(offset: int, limit: int, query: str | None = None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        where, args = ("WHERE nick LIKE ?", (f"%{query}%",)) if query else ("", ())
+        cur = await db.execute(f"SELECT COUNT(*) FROM users {where}", args)
+        total = (await cur.fetchone())[0]
+        cur = await db.execute(f"SELECT * FROM users {where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                               args + (limit, offset))
+        return await cur.fetchall(), total
+
+
+async def ban(telegram_id: int, days: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET banned_until = ? WHERE telegram_id = ?", (_now() + days * 86400, telegram_id))
+        await db.execute("DELETE FROM sessions WHERE telegram_id = ?", (telegram_id,))   # kicked out of the game
+        await db.commit()
+
+
+async def unban(telegram_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET banned_until = NULL WHERE telegram_id = ?", (telegram_id,))
+        await db.commit()
+
+
+async def give_beta(telegram_id: int) -> None:
+    """+3 months (counted from the end of the current subscription when it is still active)."""
+    row = await get_user(telegram_id)
+    if not row:
+        return
+    cur_end = row["beta_until"] or 0
+    if cur_end >= FOREVER:
+        return
+    start = max(_now(), cur_end)
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET beta_until = ? WHERE telegram_id = ?",
+                         (start + BETA_GRANT_DAYS * 86400, telegram_id))
+        await db.commit()
+
+
+async def take_beta(telegram_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET beta_until = NULL WHERE telegram_id = ?", (telegram_id,))
+        await db.commit()
+
+
+async def set_role(telegram_id: int, role: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET role = ? WHERE telegram_id = ?", (role, telegram_id))
+        await db.commit()
+
+
+# ---------------------------------------------------------------- friends
+
+async def list_friends(telegram_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT u.* FROM friends f JOIN users u ON u.telegram_id = f.friend_id WHERE f.user_id = ? ORDER BY u.nick",
+            (telegram_id,))
+        return await cur.fetchall()
+
+
+async def are_friends(a: int, b: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT 1 FROM friends WHERE user_id = ? AND friend_id = ?", (a, b))
+        return await cur.fetchone() is not None
+
+
+async def has_request(from_id: int, to_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT 1 FROM friend_requests WHERE from_id = ? AND to_id = ?", (from_id, to_id))
+        return await cur.fetchone() is not None
+
+
+async def add_request(from_id: int, to_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO friend_requests (from_id, to_id, created_at) VALUES (?, ?, ?)",
+                         (from_id, to_id, _now()))
+        await db.commit()
+
+
+async def incoming_requests(to_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT u.* FROM friend_requests r JOIN users u ON u.telegram_id = r.from_id WHERE r.to_id = ? "
+            "ORDER BY r.created_at", (to_id,))
+        return await cur.fetchall()
+
+
+async def drop_request(from_id: int, to_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("DELETE FROM friend_requests WHERE from_id = ? AND to_id = ?", (from_id, to_id))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def make_friends(a: int, b: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO friends (user_id, friend_id) VALUES (?, ?)", (a, b))
+        await db.execute("INSERT OR IGNORE INTO friends (user_id, friend_id) VALUES (?, ?)", (b, a))
+        await db.execute("DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
+                         (a, b, b, a))
+        await db.commit()
+
+
+async def remove_friends(a: int, b: int) -> None:
+    """Removing a friend removes it on both sides."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM friends WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)",
+                         (a, b, b, a))
+        await db.commit()
+
+
+# ---------------------------------------------------------------- cloud configs
+
+async def add_cloud_config(name: str, scope: str, target_id: int | None, data: str, uploaded_by: int) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO cloud_configs (name, scope, target_id, data, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (name, scope, target_id, data, uploaded_by, _now()))
+        await db.commit()
+        return cur.lastrowid
+
+
+async def list_cloud_configs():
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT c.id, c.name, c.scope, c.target_id, u.nick AS target_nick FROM cloud_configs c "
+            "LEFT JOIN users u ON u.telegram_id = c.target_id ORDER BY c.id DESC LIMIT 40")
+        return await cur.fetchall()
+
+
+async def delete_cloud_config(config_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM cloud_configs WHERE id = ?", (config_id,))
+        await db.commit()
+
+
+async def cloud_configs_for(user_row) -> list[dict]:
+    """Everything this user may see: configs for all, for Beta (only with an active Beta) and personal ones."""
+    beta = beta_active(user_row)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT name, data FROM cloud_configs WHERE scope = 'all' OR (scope = 'beta' AND ?) "
+            "OR (scope = 'user' AND target_id = ?) ORDER BY id", (1 if beta else 0, user_row["telegram_id"]))
+        return [{"name": r["name"], "data": r["data"]} for r in await cur.fetchall()]
+
+
+# ---------------------------------------------------------------- login codes
+
+async def create_code() -> tuple[str, int]:
+    """New random 6 digit code made by the server. Returns (code, seconds it lives)."""
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM login_codes WHERE expires_at < ?", (now - 3600,))
+        for _ in range(30):
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            cur = await db.execute("SELECT 1 FROM login_codes WHERE code = ?", (code,))
+            if await cur.fetchone() is None:
+                await db.execute("INSERT INTO login_codes (code, created_at, expires_at) VALUES (?, ?, ?)",
+                                 (code, now, now + CODE_TTL_SECONDS))
+                await db.commit()
+                return code, CODE_TTL_SECONDS
+    raise RuntimeError("could not create a code")
+
+
+async def activate_code(code: str, telegram_id: int) -> str:
+    """Called by the bot (/login code). Returns 'ok', 'invalid', 'expired' or 'banned'."""
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
+        user = await cur.fetchone()
+        if is_banned(user):
+            return "banned"
+        cur = await db.execute("SELECT * FROM login_codes WHERE code = ?", (code,))
+        row = await cur.fetchone()
+        if row is None or row["telegram_id"] is not None:
+            return "invalid"
+        if row["expires_at"] < now:
+            return "expired"
+        token = secrets.token_urlsafe(32)
+        await db.execute("DELETE FROM sessions WHERE telegram_id = ?", (telegram_id,))   # one live session per account
+        await db.execute("INSERT INTO sessions (token, telegram_id, created_at, last_seen) VALUES (?, ?, ?, ?)",
+                         (token, telegram_id, now, now))
+        await db.execute("UPDATE login_codes SET telegram_id = ?, token = ? WHERE code = ?", (telegram_id, token, code))
+        await db.commit()
+        return "ok"
+
+
+async def poll_code(code: str):
+    """Called by the game. Returns (status, token). The token is handed over exactly once."""
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM login_codes WHERE code = ?", (code,))
+        row = await cur.fetchone()
+        if row is None:
+            return "invalid", None
+        if row["token"] is None:
+            return ("expired", None) if row["expires_at"] < now else ("pending", None)
+        if row["delivered"]:
+            return "used", None
+        await db.execute("UPDATE login_codes SET delivered = 1 WHERE code = ?", (code,))
+        await db.commit()
+        return "ok", row["token"]
+
+
+# ---------------------------------------------------------------- sessions
+
+async def session_user(token: str, touch: bool = False):
+    """Returns (user_row | None, reason). A session lives while the game keeps pinging."""
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM sessions WHERE token = ?", (token,))
+        s = await cur.fetchone()
+        if s is None:
+            return None, "no_session"
+        if now - s["last_seen"] > SESSION_TIMEOUT:
+            await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            await db.commit()
+            return None, "timeout"
+        cur = await db.execute("SELECT * FROM users WHERE telegram_id = ?", (s["telegram_id"],))
+        user = await cur.fetchone()
+        if user is None or is_banned(user):
+            await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+            await db.commit()
+            return None, "banned"
+        if touch:
+            await db.execute("UPDATE sessions SET last_seen = ? WHERE token = ?", (now, token))
+            await db.commit()
+        return user, "ok"
+
+
+async def end_session(token: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
+        await db.commit()
