@@ -73,10 +73,17 @@ async def login_poll(code: str, request: Request):
 
 
 @app.post("/api/session/ping")
-async def session_ping(request: Request, nick: str = "", authorization: str = Header(default="")):
-    """Keeps the session alive (10s TTL) and keeps the player's current Minecraft nick fresh."""
+async def session_ping(
+    request: Request,
+    nick: str = "",
+    client: str = "1.21.4",
+    authorization: str = Header(default=""),
+):
+    """Keeps the session alive (10s TTL), enforces Beta on 26.2, and keeps the player's MC nick fresh."""
     limit("ping:" + ip(request), 60)
     user, token = await auth(authorization, touch=True)
+    if client.strip() == "26.2" and not db.beta_active(user):
+        raise HTTPException(status_code=403, detail="beta_required")
     import re
     if nick and re.fullmatch(r"[A-Za-z0-9_]{3,16}", nick):
         _minecraft_names[user["telegram_id"]] = (token, nick, time.monotonic())
