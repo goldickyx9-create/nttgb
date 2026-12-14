@@ -475,7 +475,8 @@ async def end_user_launcher_sessions(telegram_id: int) -> bool:
 
 
 async def create_game_session_for_user(telegram_id: int) -> tuple[str, str | None]:
-    """Creates a fresh game session directly for an authenticated launcher user (enforces max 1 game session)."""
+    """Creates a fresh game session directly for an authenticated launcher user (enforces max 1 game session).
+    Gives a 90s startup grace window while Minecraft & mods load; first ping resets last_seen to now."""
     now = _now()
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM sessions WHERE telegram_id = ? AND last_seen < ?",
@@ -486,7 +487,7 @@ async def create_game_session_for_user(telegram_id: int) -> tuple[str, str | Non
             return "already_active", None
         token = secrets.token_urlsafe(32)
         await db.execute("INSERT INTO sessions (token, telegram_id, created_at, last_seen) VALUES (?, ?, ?, ?)",
-                         (token, telegram_id, now, now))
+                         (token, telegram_id, now, now + 90))
         await db.commit()
         return "ok", token
 
