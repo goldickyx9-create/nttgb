@@ -17,6 +17,11 @@ DATA_DIR = os.getenv("DATA_DIR", "").strip()
 _default_db = os.path.join(DATA_DIR, "notevisuals.db") if DATA_DIR else "notevisuals.db"
 DB_PATH = os.getenv("DB_PATH", _default_db)
 
+# Optional automatic GitHub DB sync (set GITHUB_TOKEN in hosting environment variables)
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_DB_REPO = os.getenv("GITHUB_DB_REPO", "goldickyx9-create/NoteVisuals").strip()
+GITHUB_DB_FILE = os.getenv("GITHUB_DB_FILE", "backups/notevisuals.db").strip()
+
 DOWNLOAD_URL = os.getenv("DOWNLOAD_URL", "").strip()
 SUPPORT_URL = os.getenv("SUPPORT_URL", "").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "").strip()

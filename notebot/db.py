@@ -5,6 +5,7 @@ import time
 
 import aiosqlite
 
+from . import gh_sync
 from .config import (BETA_GRANT_DAYS, CODE_TTL_SECONDS, DB_PATH, FOREVER,
                      OWNER_IDS, SESSION_TIMEOUT)
 
@@ -125,9 +126,18 @@ async def create_user(telegram_id: int, nick: str, lang: str) -> bool:
                 "INSERT INTO users (telegram_id, nick, lang, created_at, role, beta_until) VALUES (?, ?, ?, ?, ?, ?)",
                 (telegram_id, nick, lang, _now(), ROLE_OWNER if owner else ROLE_USER, FOREVER if owner else None))
             await db.commit()
+        gh_sync.mark_dirty()
         return True
     except aiosqlite.IntegrityError:
         return False
+
+
+async def set_lang(telegram_id: int, lang: str) -> None:
+    lang = "ru" if lang == "ru" else "en"
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE users SET lang = ? WHERE telegram_id = ?", (lang, telegram_id))
+        await db.commit()
+    gh_sync.mark_dirty()
 
 
 def is_banned(row) -> bool:
@@ -155,12 +165,14 @@ async def ban(telegram_id: int, days: int) -> None:
         await db.execute("DELETE FROM sessions WHERE telegram_id = ?", (telegram_id,))   # kicked out of the game
         await db.execute("DELETE FROM launcher_sessions WHERE telegram_id = ?", (telegram_id,))  # kicked out of launcher
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 async def unban(telegram_id: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET banned_until = NULL WHERE telegram_id = ?", (telegram_id,))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 async def give_beta(telegram_id: int) -> None:
@@ -176,18 +188,21 @@ async def give_beta(telegram_id: int) -> None:
         await db.execute("UPDATE users SET beta_until = ? WHERE telegram_id = ?",
                          (start + BETA_GRANT_DAYS * 86400, telegram_id))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 async def take_beta(telegram_id: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET beta_until = NULL WHERE telegram_id = ?", (telegram_id,))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 async def set_role(telegram_id: int, role: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET role = ? WHERE telegram_id = ?", (role, telegram_id))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 # ---------------------------------------------------------------- friends
@@ -243,6 +258,7 @@ async def make_friends(a: int, b: int) -> None:
         await db.execute("DELETE FROM friend_requests WHERE (from_id = ? AND to_id = ?) OR (from_id = ? AND to_id = ?)",
                          (a, b, b, a))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 async def remove_friends(a: int, b: int) -> None:
@@ -251,6 +267,7 @@ async def remove_friends(a: int, b: int) -> None:
         await db.execute("DELETE FROM friends WHERE (user_id = ? AND friend_id = ?) OR (user_id = ? AND friend_id = ?)",
                          (a, b, b, a))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 # ---------------------------------------------------------------- cloud configs
@@ -261,7 +278,9 @@ async def add_cloud_config(name: str, scope: str, target_id: int | None, data: s
             "INSERT INTO cloud_configs (name, scope, target_id, data, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?)",
             (name, scope, target_id, data, uploaded_by, _now()))
         await db.commit()
-        return cur.lastrowid
+        cid = cur.lastrowid
+    gh_sync.mark_dirty()
+    return cid
 
 
 async def list_cloud_configs():
@@ -277,6 +296,7 @@ async def delete_cloud_config(config_id: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM cloud_configs WHERE id = ?", (config_id,))
         await db.commit()
+    gh_sync.mark_dirty()
 
 
 async def cloud_configs_for(user_row) -> list[dict]:

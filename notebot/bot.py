@@ -51,7 +51,7 @@ def main_menu(lang: str, row, active_session: bool = False, active_launcher: boo
         [link("btn_download", config.DOWNLOAD_URL, "dl")],
         [link("btn_support", config.SUPPORT_URL, "soon")],
         [btn(t(lang, "btn_account"), "acc"), btn(t(lang, "btn_friends"), "fr")],
-        [btn(t(lang, "btn_buy_beta"), "beta")],
+        [btn(t(lang, "btn_buy_beta"), "beta"), btn(t(lang, "btn_lang"), "toggle_lang")],
         [link("btn_channel", config.CHANNEL_URL, "soon"), link("btn_discord", config.DISCORD_URL, "soon")],
     ]
     if active_session:
@@ -193,6 +193,22 @@ async def menu(call: CallbackQuery, state: FSMContext):
         launcher_active = await db.has_active_launcher_session(user["telegram_id"])
         await call.message.edit_text(menu_text(user, active, launcher_active),
                                      reply_markup=main_menu(user["lang"], user, active, launcher_active))
+    await call.answer()
+
+
+@router.callback_query(F.data == "toggle_lang")
+async def toggle_lang_cb(call: CallbackQuery):
+    user = await db.get_user(call.from_user.id)
+    if not user:
+        await call.answer()
+        return
+    new_lang = "en" if user["lang"] == "ru" else "ru"
+    await db.set_lang(user["telegram_id"], new_lang)
+    user = await db.get_user(call.from_user.id)
+    active = await db.has_active_session(user["telegram_id"])
+    launcher_active = await db.has_active_launcher_session(user["telegram_id"])
+    await call.message.edit_text(menu_text(user, active, launcher_active),
+                                 reply_markup=main_menu(user["lang"], user, active, launcher_active))
     await call.answer()
 
 
