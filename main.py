@@ -22,8 +22,8 @@ async def main() -> None:
                                BotCommand(command="login", description="Log in to the game: /login code"),
                                BotCommand(command="admin", description="Admin panel (admins only)")])
     server = uvicorn.Server(uvicorn.Config(api.app, host=config.API_HOST, port=config.API_PORT, log_level="info"))
-    # the bot (long polling, needs no open port) and the API for the game run in one process
-    await asyncio.gather(dp.start_polling(bot), server.serve())
+    # the bot (long polling, needs no open port), API and 12h DB auto-backup run in one process
+    await asyncio.gather(dp.start_polling(bot), server.serve(), bot_handlers.backup_loop(bot))
 
 
 if __name__ == "__main__":

@@ -5,7 +5,8 @@ import time
 
 import aiosqlite
 
-from .config import (BETA_GRANT_DAYS, CODE_TTL_SECONDS, DB_PATH, FOREVER, OWNER_IDS, SESSION_TIMEOUT)
+from .config import (BETA_GRANT_DAYS, CODE_TTL_SECONDS, DB_PATH, FOREVER,
+                     OWNER_IDS, SESSION_TIMEOUT)
 
 ROLE_USER, ROLE_ADMIN, ROLE_OWNER = 0, 1, 2
 
@@ -25,11 +26,20 @@ CREATE TABLE IF NOT EXISTS login_codes (
     expires_at  INTEGER NOT NULL,
     telegram_id INTEGER,
     token       TEXT,
-    delivered   INTEGER NOT NULL DEFAULT 0
+    delivered   INTEGER NOT NULL DEFAULT 0,
+    kind        TEXT NOT NULL DEFAULT 'game',
+    device_id   TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS sessions (
     token       TEXT PRIMARY KEY,
     telegram_id INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL,
+    last_seen   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS launcher_sessions (
+    token       TEXT PRIMARY KEY,
+    telegram_id INTEGER NOT NULL,
+    device_id   TEXT NOT NULL DEFAULT '',
     created_at  INTEGER NOT NULL,
     last_seen   INTEGER NOT NULL DEFAULT 0
 );
@@ -75,6 +85,8 @@ async def init() -> None:
         await _add_column(db, "users", "role", "INTEGER NOT NULL DEFAULT 0")
         await _add_column(db, "users", "banned_until", "INTEGER")
         await _add_column(db, "sessions", "last_seen", "INTEGER NOT NULL DEFAULT 0")
+        await _add_column(db, "login_codes", "kind", "TEXT NOT NULL DEFAULT 'game'")
+        await _add_column(db, "login_codes", "device_id", "TEXT NOT NULL DEFAULT ''")
         for oid in OWNER_IDS:
             await db.execute("UPDATE users SET role = ?, beta_until = ?, banned_until = NULL WHERE telegram_id = ?",
                              (ROLE_OWNER, FOREVER, oid))
@@ -141,6 +153,7 @@ async def ban(telegram_id: int, days: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("UPDATE users SET banned_until = ? WHERE telegram_id = ?", (_now() + days * 86400, telegram_id))
         await db.execute("DELETE FROM sessions WHERE telegram_id = ?", (telegram_id,))   # kicked out of the game
+        await db.execute("DELETE FROM launcher_sessions WHERE telegram_id = ?", (telegram_id,))  # kicked out of launcher
         await db.commit()
 
 
@@ -279,54 +292,78 @@ async def cloud_configs_for(user_row) -> list[dict]:
 
 # ---------------------------------------------------------------- login codes
 
-async def create_code() -> tuple[str, int]:
-    """New random 6 digit code made by the server. Returns (code, seconds it lives)."""
+async def create_code(kind: str = "game", device_id: str = "") -> tuple[str, int]:
+    """New random 6 digit code made by the server. kind is 'game' or 'launcher'."""
     now = _now()
+    kind = "launcher" if kind == "launcher" else "game"
+    device_id = (device_id or "").strip()[:64]
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM login_codes WHERE expires_at < ?", (now - 3600,))
         for _ in range(30):
             code = f"{secrets.randbelow(1_000_000):06d}"
             cur = await db.execute("SELECT 1 FROM login_codes WHERE code = ?", (code,))
             if await cur.fetchone() is None:
-                await db.execute("INSERT INTO login_codes (code, created_at, expires_at) VALUES (?, ?, ?)",
-                                 (code, now, now + CODE_TTL_SECONDS))
+                await db.execute(
+                    "INSERT INTO login_codes (code, created_at, expires_at, kind, device_id) VALUES (?, ?, ?, ?, ?)",
+                    (code, now, now + CODE_TTL_SECONDS, kind, device_id))
                 await db.commit()
                 return code, CODE_TTL_SECONDS
     raise RuntimeError("could not create a code")
 
 
-async def activate_code(code: str, telegram_id: int) -> str:
-    """Called by the bot (/login code). Returns 'ok', 'invalid', 'expired' or 'banned'."""
+async def activate_code(code: str, telegram_id: int) -> tuple[str, str]:
+    """Called by the bot (/login code). Returns (status, kind) where kind is 'game' or 'launcher'."""
     now = _now()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
         user = await cur.fetchone()
         if is_banned(user):
-            return "banned"
+            return "banned", "game"
         cur = await db.execute("SELECT * FROM login_codes WHERE code = ?", (code,))
         row = await cur.fetchone()
         if row is None or row["telegram_id"] is not None:
-            return "invalid"
+            return "invalid", "game"
+        kind = row["kind"] if "kind" in row.keys() and row["kind"] else "game"
         if row["expires_at"] < now:
-            return "expired"
-        token = secrets.token_urlsafe(32)
-        await db.execute("DELETE FROM sessions WHERE telegram_id = ?", (telegram_id,))   # one live session per account
-        await db.execute("INSERT INTO sessions (token, telegram_id, created_at, last_seen) VALUES (?, ?, ?, ?)",
-                         (token, telegram_id, now, now))
+            return "expired", kind
+        if kind == "launcher":
+            # Persistent launcher session: stays active until explicit logout in launcher or bot
+            cur = await db.execute("SELECT 1 FROM launcher_sessions WHERE telegram_id = ?", (telegram_id,))
+            if await cur.fetchone() is not None:
+                await db.commit()
+                return "already_active", "launcher"
+            token = secrets.token_urlsafe(32)
+            device_id = row["device_id"] if "device_id" in row.keys() and row["device_id"] else ""
+            await db.execute(
+                "INSERT INTO launcher_sessions (token, telegram_id, device_id, created_at, last_seen) VALUES (?, ?, ?, ?, ?)",
+                (token, telegram_id, device_id, now, now))
+        else:
+            await db.execute("DELETE FROM sessions WHERE telegram_id = ? AND last_seen < ?",
+                             (telegram_id, now - SESSION_TIMEOUT))
+            cur = await db.execute("SELECT 1 FROM sessions WHERE telegram_id = ?", (telegram_id,))
+            if await cur.fetchone() is not None:
+                await db.commit()
+                return "already_active", "game"
+            token = secrets.token_urlsafe(32)
+            await db.execute("INSERT INTO sessions (token, telegram_id, created_at, last_seen) VALUES (?, ?, ?, ?)",
+                             (token, telegram_id, now, now))
         await db.execute("UPDATE login_codes SET telegram_id = ?, token = ? WHERE code = ?", (telegram_id, token, code))
         await db.commit()
-        return "ok"
+        return "ok", kind
 
 
-async def poll_code(code: str):
-    """Called by the game. Returns (status, token). The token is handed over exactly once."""
+async def poll_code(code: str, expected_kind: str = "game"):
+    """Called by the game or launcher. Returns (status, token). The token is handed over exactly once."""
     now = _now()
     async with aiosqlite.connect(DB_PATH) as db:
         db.row_factory = aiosqlite.Row
         cur = await db.execute("SELECT * FROM login_codes WHERE code = ?", (code,))
         row = await cur.fetchone()
         if row is None:
+            return "invalid", None
+        kind = row["kind"] if "kind" in row.keys() and row["kind"] else "game"
+        if kind != expected_kind:
             return "invalid", None
         if row["token"] is None:
             return ("expired", None) if row["expires_at"] < now else ("pending", None)
@@ -368,3 +405,98 @@ async def end_session(token: str) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
         await db.commit()
+
+
+async def has_active_session(telegram_id: int) -> bool:
+    """True when this account currently has a live (non-expired) game session."""
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM sessions WHERE telegram_id = ? AND last_seen < ?",
+                         (telegram_id, now - SESSION_TIMEOUT))
+        cur = await db.execute("SELECT 1 FROM sessions WHERE telegram_id = ?", (telegram_id,))
+        alive = await cur.fetchone() is not None
+        await db.commit()
+        return alive
+
+
+async def end_user_sessions(telegram_id: int) -> bool:
+    """Force-ends all active game sessions for this Telegram user (kicks them in-game on next ping)."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("DELETE FROM sessions WHERE telegram_id = ?", (telegram_id,))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+# ---------------------------------------------------------------- launcher sessions (1 per device/account)
+
+async def launcher_session_user(token: str, device_id: str = "", touch: bool = False):
+    """Returns (user_row | None, reason). Persistent across restarts; ends only on logout, bot kick, or ban."""
+    now = _now()
+    device_id = (device_id or "").strip()[:64]
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM launcher_sessions WHERE token = ?", (token,))
+        s = await cur.fetchone()
+        if s is None:
+            return None, "no_session"
+        if s["device_id"] and device_id and s["device_id"] != device_id:
+            return None, "wrong_device"
+        cur = await db.execute("SELECT * FROM users WHERE telegram_id = ?", (s["telegram_id"],))
+        user = await cur.fetchone()
+        if user is None or is_banned(user):
+            await db.execute("DELETE FROM launcher_sessions WHERE token = ?", (token,))
+            await db.commit()
+            return None, "banned"
+        if touch:
+            await db.execute("UPDATE launcher_sessions SET last_seen = ? WHERE token = ?", (now, token))
+            await db.commit()
+        return user, "ok"
+
+
+async def end_launcher_session(token: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM launcher_sessions WHERE token = ?", (token,))
+        await db.commit()
+
+
+async def has_active_launcher_session(telegram_id: int) -> bool:
+    """True when this account currently has an active launcher session."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT 1 FROM launcher_sessions WHERE telegram_id = ?", (telegram_id,))
+        return await cur.fetchone() is not None
+
+
+async def end_user_launcher_sessions(telegram_id: int) -> bool:
+    """Force-ends all active launcher sessions for this Telegram user."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("DELETE FROM launcher_sessions WHERE telegram_id = ?", (telegram_id,))
+        await db.commit()
+        return cur.rowcount > 0
+
+
+async def create_game_session_for_user(telegram_id: int) -> tuple[str, str | None]:
+    """Creates a fresh game session directly for an authenticated launcher user (enforces max 1 game session)."""
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM sessions WHERE telegram_id = ? AND last_seen < ?",
+                         (telegram_id, now - SESSION_TIMEOUT))
+        cur = await db.execute("SELECT 1 FROM sessions WHERE telegram_id = ?", (telegram_id,))
+        if await cur.fetchone() is not None:
+            await db.commit()
+            return "already_active", None
+        token = secrets.token_urlsafe(32)
+        await db.execute("INSERT INTO sessions (token, telegram_id, created_at, last_seen) VALUES (?, ?, ?, ?)",
+                         (token, telegram_id, now, now))
+        await db.commit()
+        return "ok", token
+
+
+async def online_friends(telegram_id: int):
+    async with aiosqlite.connect(DB_PATH) as conn:
+        conn.row_factory = aiosqlite.Row
+        cur = await conn.execute(
+            "SELECT DISTINCT u.* FROM friends f JOIN users u ON u.telegram_id = f.friend_id "
+            "JOIN sessions s ON s.telegram_id = u.telegram_id "
+            "WHERE f.user_id = ? AND s.last_seen >= ? ORDER BY u.nick",
+            (telegram_id, _now() - SESSION_TIMEOUT))
+        return [row for row in await cur.fetchall() if not is_banned(row)]

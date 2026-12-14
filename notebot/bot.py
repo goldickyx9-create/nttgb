@@ -1,4 +1,10 @@
+import asyncio
+import datetime
+import os
 import re
+import shutil
+import sqlite3
+import tempfile
 import time
 from collections import defaultdict, deque
 
@@ -8,7 +14,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, FSInputFile, Message
 
-from . import config, db, releases
+from . import api, config, db, releases
 from .texts import t
 from .ui import beta_text, btn, fmt_date, kb, role_text
 
@@ -37,7 +43,7 @@ class BanMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
-def main_menu(lang: str, row) -> object:
+def main_menu(lang: str, row, active_session: bool = False, active_launcher: bool = False) -> object:
     def link(key, url, cb):
         return btn(t(lang, key), url=url) if url else btn(t(lang, key), cb)
 
@@ -48,9 +54,20 @@ def main_menu(lang: str, row) -> object:
         [btn(t(lang, "btn_buy_beta"), "beta")],
         [link("btn_channel", config.CHANNEL_URL, "soon"), link("btn_discord", config.DISCORD_URL, "soon")],
     ]
+    if active_session:
+        rows.append([btn(t(lang, "btn_end_session"), "end_session")])
+    if active_launcher:
+        rows.append([btn(t(lang, "btn_end_launcher_session"), "end_launcher_session")])
     if row and row["role"] >= db.ROLE_ADMIN:
         rows.append([btn(t(lang, "btn_admin"), "admin")])
     return kb(*rows)
+
+
+def menu_text(row, active_session: bool, active_launcher: bool = False) -> str:
+    lang = row["lang"]
+    game_st = t(lang, "session_active" if active_session else "session_inactive")
+    launcher_st = t(lang, "launcher_session_active" if active_launcher else "launcher_session_inactive")
+    return t(lang, "welcome", nick=row["nick"]) + "\n\n" + game_st + "\n" + launcher_st
 
 
 _attempts: dict[int, deque] = defaultdict(deque)
@@ -69,7 +86,10 @@ def too_many_attempts(user_id: int) -> bool:
 
 
 async def show_menu(target, row) -> None:
-    await target.answer(t(row["lang"], "welcome", nick=row["nick"]), reply_markup=main_menu(row["lang"], row))
+    active = await db.has_active_session(row["telegram_id"])
+    launcher_active = await db.has_active_launcher_session(row["telegram_id"])
+    await target.answer(menu_text(row, active, launcher_active),
+                        reply_markup=main_menu(row["lang"], row, active, launcher_active))
 
 
 # ---------------------------------------------------------------- start + registration
@@ -169,9 +189,40 @@ async def menu(call: CallbackQuery, state: FSMContext):
     await state.clear()
     user = await db.get_user(call.from_user.id)
     if user:
-        await call.message.edit_text(t(user["lang"], "welcome", nick=user["nick"]),
-                                     reply_markup=main_menu(user["lang"], user))
+        active = await db.has_active_session(user["telegram_id"])
+        launcher_active = await db.has_active_launcher_session(user["telegram_id"])
+        await call.message.edit_text(menu_text(user, active, launcher_active),
+                                     reply_markup=main_menu(user["lang"], user, active, launcher_active))
     await call.answer()
+
+
+@router.callback_query(F.data == "end_session")
+async def end_session_cb(call: CallbackQuery):
+    user = await db.get_user(call.from_user.id)
+    if not user:
+        await call.answer()
+        return
+    lang = user["lang"]
+    ended = await db.end_user_sessions(user["telegram_id"])
+    api.drop_user_runtime(user["telegram_id"])
+    launcher_active = await db.has_active_launcher_session(user["telegram_id"])
+    await call.message.edit_text(menu_text(user, False, launcher_active),
+                                 reply_markup=main_menu(lang, user, False, launcher_active))
+    await call.answer(t(lang, "session_ended" if ended else "session_none"), show_alert=True)
+
+
+@router.callback_query(F.data == "end_launcher_session")
+async def end_launcher_session_cb(call: CallbackQuery):
+    user = await db.get_user(call.from_user.id)
+    if not user:
+        await call.answer()
+        return
+    lang = user["lang"]
+    ended = await db.end_user_launcher_sessions(user["telegram_id"])
+    game_active = await db.has_active_session(user["telegram_id"])
+    await call.message.edit_text(menu_text(user, game_active, False),
+                                 reply_markup=main_menu(lang, user, game_active, False))
+    await call.answer(t(lang, "launcher_session_ended" if ended else "session_none"), show_alert=True)
 
 
 @router.callback_query(F.data == "acc")
@@ -211,12 +262,105 @@ async def login(message: Message, command: CommandObject):
     if not re.fullmatch(r"\d{6}", code):
         await message.answer(t(lang, "login_usage"))
         return
-    result = await db.activate_code(code, message.from_user.id)
+    result, kind = await db.activate_code(code, message.from_user.id)
     if result == "ok":
-        await message.answer(t(lang, "login_ok", nick=user["nick"]))
+        key = "login_ok_launcher" if kind == "launcher" else "login_ok"
+        await message.answer(t(lang, key, nick=user["nick"]))
+    elif result == "already_active":
+        key = "login_already_active_launcher" if kind == "launcher" else "login_already_active"
+        await message.answer(t(lang, key))
     elif result == "expired":
         await message.answer(t(lang, "login_expired"))
     elif result == "banned":
         await message.answer(t(lang, "banned", until=fmt_date(user["banned_until"])))
     else:
         await message.answer(t(lang, "login_invalid"))
+
+
+# ---------------------------------------------------------------- DB backup (every 12h) & owner restore
+
+def _make_db_snapshot() -> tuple[str, int]:
+    """Creates a clean consistent SQLite snapshot in a temp file and returns (path, user_count)."""
+    tmp = tempfile.NamedTemporaryFile(prefix="notevisuals_backup_", suffix=".db", delete=False)
+    tmp.close()
+    src = sqlite3.connect(config.DB_PATH)
+    dst = sqlite3.connect(tmp.name)
+    try:
+        src.backup(dst)
+        cur = dst.execute("SELECT COUNT(*) FROM users")
+        users_cnt = int(cur.fetchone()[0])
+    finally:
+        dst.close()
+        src.close()
+    return tmp.name, users_cnt
+
+
+async def send_db_backup(bot_instance, chat_id: int, label: str = "Автобэкап (12ч)") -> None:
+    if not os.path.exists(config.DB_PATH):
+        return
+    snap_path, users_cnt = await asyncio.to_thread(_make_db_snapshot)
+    try:
+        stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M")
+        caption = f"💾 {label}\nПользователей: {users_cnt}\nВремя: {stamp.replace('_', ' ')}"
+        await bot_instance.send_document(
+            chat_id,
+            FSInputFile(snap_path, filename=f"notevisuals_{stamp}.db"),
+            caption=caption,
+        )
+    finally:
+        try:
+            os.remove(snap_path)
+        except OSError:
+            pass
+
+
+async def backup_loop(bot_instance) -> None:
+    """Sends a database backup to all OWNER_IDS every 12 hours."""
+    while True:
+        await asyncio.sleep(12 * 3600)
+        for oid in config.OWNER_IDS:
+            try:
+                await send_db_backup(bot_instance, oid, "Автобэкап (каждые 12ч)")
+            except Exception:
+                pass
+
+
+@router.message(Command("backup"))
+async def backup_cmd(message: Message):
+    if message.from_user.id not in config.OWNER_IDS:
+        return
+    try:
+        await send_db_backup(message.bot, message.chat.id, "Ручной бэкап")
+    except Exception as e:
+        await message.answer(f"Ошибка бэкапа: {e}")
+
+
+@router.message(F.document)
+async def restore_db_doc(message: Message):
+    """Owner can restore notevisuals.db by sending a .db file with caption /restore."""
+    if message.from_user.id not in config.OWNER_IDS:
+        return
+    caption = (message.caption or "").strip().lower()
+    doc = message.document
+    if not doc or not (doc.file_name or "").lower().endswith(".db") or caption != "/restore":
+        return
+    tmp = tempfile.NamedTemporaryFile(prefix="nv_restore_", suffix=".db", delete=False)
+    tmp.close()
+    try:
+        await message.bot.download(doc, destination=tmp.name)
+        # Validate SQLite DB and check users table
+        con = sqlite3.connect(tmp.name)
+        try:
+            cnt = int(con.execute("SELECT COUNT(*) FROM users").fetchone()[0])
+        finally:
+            con.close()
+        shutil.copy2(tmp.name, config.DB_PATH)
+        await db.init()
+        await message.answer(f"✅ База данных восстановлена! Пользователей: {cnt}")
+    except Exception as e:
+        await message.answer(f"❌ Не удалось восстановить базу: {e}")
+    finally:
+        try:
+            os.remove(tmp.name)
+        except OSError:
+            pass

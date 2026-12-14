@@ -41,6 +41,16 @@ async def auth(authorization: str, touch: bool = False):
     return user, token
 
 
+async def auth_launcher(authorization: str, device_id: str = "", touch: bool = False):
+    token = authorization.removeprefix("Bearer ").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="no token")
+    user, reason = await db.launcher_session_user(token, device_id=device_id, touch=touch)
+    if user is None:
+        raise HTTPException(status_code=401, detail=reason)
+    return user, token
+
+
 @app.post("/api/login/start")
 async def login_start(request: Request):
     """The game asks for a fresh 6 digit code (once per game launch)."""
@@ -63,10 +73,13 @@ async def login_poll(code: str, request: Request):
 
 
 @app.post("/api/session/ping")
-async def session_ping(request: Request, authorization: str = Header(default="")):
-    """Keeps the session alive and returns the current account state (Beta can start / end meanwhile)."""
-    limit("ping:" + ip(request), 30)
-    user, _ = await auth(authorization, touch=True)
+async def session_ping(request: Request, nick: str = "", authorization: str = Header(default="")):
+    """Keeps the session alive (10s TTL) and keeps the player's current Minecraft nick fresh."""
+    limit("ping:" + ip(request), 60)
+    user, token = await auth(authorization, touch=True)
+    import re
+    if nick and re.fullmatch(r"[A-Za-z0-9_]{3,16}", nick):
+        _minecraft_names[user["telegram_id"]] = (token, nick, time.monotonic())
     return account_info(user)
 
 
@@ -74,8 +87,68 @@ async def session_ping(request: Request, authorization: str = Header(default="")
 async def logout(authorization: str = Header(default="")):
     token = authorization.removeprefix("Bearer ").strip()
     if token:
+        user, _ = await db.session_user(token)
         await db.end_session(token)
+        if user is not None:
+            drop_user_runtime(user["telegram_id"])
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- launcher auth & sessions (1 per device)
+
+@app.post("/api/launcher/login/start")
+async def launcher_login_start(request: Request, device_id: str = ""):
+    """Launcher asks for a fresh 6 digit code bound to its device_id."""
+    limit("lstart:" + ip(request), 30)
+    code, ttl = await db.create_code(kind="launcher", device_id=device_id)
+    return {"code": code, "expires_in": ttl}
+
+
+@app.get("/api/launcher/login/poll")
+async def launcher_login_poll(code: str, request: Request):
+    """Launcher polls until the code is activated in the bot (/login code)."""
+    limit("lpoll:" + ip(request), 90)
+    status, token = await db.poll_code(code, expected_kind="launcher")
+    if status != "ok":
+        return {"status": status}
+    user, _ = await db.launcher_session_user(token)
+    if user is None:
+        return {"status": "invalid"}
+    return {"status": "ok", "token": token, **account_info(user)}
+
+
+@app.post("/api/launcher/session/ping")
+async def launcher_session_ping(request: Request, device_id: str = "", authorization: str = Header(default="")):
+    """Keeps the launcher session alive (15s TTL) and validates single-device binding."""
+    limit("lping:" + ip(request), 60)
+    user, _ = await auth_launcher(authorization, device_id=device_id, touch=True)
+    return account_info(user)
+
+
+@app.post("/api/launcher/logout")
+async def launcher_logout(authorization: str = Header(default="")):
+    token = authorization.removeprefix("Bearer ").strip()
+    if token:
+        await db.end_launcher_session(token)
+    return {"ok": True}
+
+
+@app.post("/api/launcher/game-session")
+async def launcher_game_session(
+    request: Request,
+    device_id: str = "",
+    client_version: str = "1.21.4",
+    authorization: str = Header(default=""),
+):
+    """Mints a live game session directly from an active launcher session so the game auto-logs in."""
+    limit("lgamesess:" + ip(request), 30)
+    user, _ = await auth_launcher(authorization, device_id=device_id, touch=True)
+    if client_version.strip() == "26.2" and not db.beta_active(user):
+        raise HTTPException(status_code=403, detail="beta_required")
+    status, game_token = await db.create_game_session_for_user(user["telegram_id"])
+    if status == "already_active":
+        raise HTTPException(status_code=409, detail="already_active")
+    return {"status": "ok", "token": game_token, **account_info(user)}
 
 
 @app.get("/api/version")
@@ -94,3 +167,138 @@ async def friends(authorization: str = Header(default="")):
 async def cloud_configs(authorization: str = Header(default="")):
     user, _ = await auth(authorization)
     return {"configs": await db.cloud_configs_for(user)}
+
+
+# Shared authenticated chat. A bounded history is kept until the bot restarts.
+_chat_messages = deque(maxlen=200)
+_chat_id = 0
+_chat_sent = {}
+
+
+@app.get("/api/chat/poll")
+async def chat_poll(after: int = 0, authorization: str = Header(default="")):
+    await auth(authorization)
+    return {"messages": [m for m in _chat_messages if m["id"] > after]}
+
+
+@app.post("/api/chat/send")
+async def chat_send(text: str, authorization: str = Header(default="")):
+    global _chat_id
+    user, _ = await auth(authorization)
+    text = text.strip()
+    if not text or len(text) > 120 or any(ord(c) < 32 or ord(c) == 127 or c == "\u00a7" for c in text):
+        raise HTTPException(status_code=400, detail="invalid message")
+    now = time.monotonic()
+    uid = user["telegram_id"]
+    if now - _chat_sent.get(uid, -10) < 2:
+        raise HTTPException(status_code=429, detail="slow down")
+    for key, sent in list(_chat_sent.items()):
+        if now - sent > 60:
+            del _chat_sent[key]
+    _chat_sent[uid] = now
+    _chat_id += 1
+    message = {"id": _chat_id, "nick": user["nick"], "text": text}
+    _chat_messages.append(message)
+    return {"ok": True, "id": _chat_id}
+
+
+# Minecraft names are session-bound and disappear on restart or session expiry.
+_minecraft_names = {}
+
+
+@app.get("/api/friends/online")
+async def friends_online(nick: str = "", authorization: str = Header(default="")):
+    user, token = await auth(authorization)
+    import re
+    if nick and not re.fullmatch(r"[A-Za-z0-9_]{3,16}", nick):
+        raise HTTPException(status_code=400, detail="invalid nickname")
+    now = time.monotonic()
+    for key, value in list(_minecraft_names.items()):
+        if now - value[2] > db.SESSION_TIMEOUT:
+            del _minecraft_names[key]
+    _minecraft_names[user["telegram_id"]] = (token, nick, now)
+    result = []
+    details = []
+    for friend in await db.online_friends(user["telegram_id"]):
+        entry = _minecraft_names.get(friend["telegram_id"])
+        mc_name = ""
+        if entry is not None and entry[1]:
+            active, _ = await db.session_user(entry[0])
+            if active is not None:
+                mc_name = entry[1]
+                if mc_name.lower() != nick.lower():
+                    result.append(mc_name)
+        details.append({"bot_nick": friend["nick"], "mc_nick": mc_name})
+    return {"friends": result, "online_details": details}
+
+
+# Live cosmetics synced per active session (disappear on logout, expiry or bot restart).
+_cosmetics: dict[int, tuple[str, str, dict, float]] = {}
+
+
+def drop_user_runtime(telegram_id: int) -> None:
+    """Clears cached MC nick and cosmetics immediately when a user logs out or ends session."""
+    _minecraft_names.pop(telegram_id, None)
+    _cosmetics.pop(telegram_id, None)
+
+
+def _clamp(v: int, lo: int, hi: int) -> int:
+    return max(lo, min(hi, v))
+
+
+@app.post("/api/cosmetics/set")
+async def cosmetics_set(
+    nick: str = "",
+    wings: int = -1,
+    hat: int = -1,
+    mask: int = -1,
+    cape: int = 0,
+    chinahat: int = 0,
+    pet: int = -1,
+    theme: int = 0,
+    authorization: str = Header(default=""),
+):
+    """Stores the caller's active cosmetics loadout for their current Minecraft nickname."""
+    user, token = await auth(authorization, touch=True)
+    import re
+    if not nick or not re.fullmatch(r"[A-Za-z0-9_]{3,16}", nick):
+        raise HTTPException(status_code=400, detail="invalid nickname")
+    now = time.monotonic()
+    ttl = max(db.SESSION_TIMEOUT + 5, 15)
+    for key, value in list(_cosmetics.items()):
+        if now - value[3] > ttl:
+            del _cosmetics[key]
+    loadout = {
+        "wings": _clamp(wings, -1, 10),
+        "hat": _clamp(hat, -1, 10),
+        "mask": _clamp(mask, -1, 10),
+        "cape": bool(cape),
+        "chinahat": bool(chinahat),
+        "pet": _clamp(pet, -1, 10),
+        "theme": _clamp(theme, 0, 30),
+    }
+    _minecraft_names[user["telegram_id"]] = (token, nick, now)
+    _cosmetics[user["telegram_id"]] = (token, nick, loadout, now)
+    return {"ok": True}
+
+
+@app.get("/api/cosmetics/all")
+@app.get("/api/cosmetics/friends")
+async def cosmetics_all(authorization: str = Header(default="")):
+    """Returns active cosmetics of ALL online NoteVisuals users (excluding offline users)."""
+    user, _ = await auth(authorization)
+    now = time.monotonic()
+    ttl = max(db.SESSION_TIMEOUT + 5, 15)
+    result = {}
+    for uid, entry in list(_cosmetics.items()):
+        if uid == user["telegram_id"]:
+            continue
+        if not entry[1] or now - entry[3] > ttl:
+            _cosmetics.pop(uid, None)
+            continue
+        active, _ = await db.session_user(entry[0])
+        if active is not None:
+            result[entry[1]] = entry[2]
+        else:
+            _cosmetics.pop(uid, None)
+    return {"cosmetics": result}
