@@ -1,4 +1,5 @@
 """The API the game talks to. Everything that matters is decided here, never inside the mod."""
+import re
 import time
 from collections import defaultdict, deque
 
@@ -49,6 +50,24 @@ async def auth_launcher(authorization: str, device_id: str = "", touch: bool = F
     if user is None:
         raise HTTPException(status_code=401, detail=reason)
     return user, token
+
+
+async def auth_any(authorization: str):
+    """Accepts either a game session token or a launcher session token."""
+    token = authorization.removeprefix("Bearer ").strip()
+    if not token:
+        raise HTTPException(status_code=401, detail="no token")
+    user, _ = await db.session_user(token)
+    if user is not None:
+        return user, token
+    user, reason = await db.launcher_session_user(token)
+    if user is None:
+        raise HTTPException(status_code=401, detail=reason)
+    return user, token
+
+
+# Shared IRC chat allowed charset: Russian, English, digits, spaces, and standard symbols (max 300 chars)
+_CHAT_RE = re.compile(r"^[A-Za-zА-Яа-яЁё0-9 !@#$%^&*()_+\-=\[\]{};:'\",.<>/?\\|~`№—–]+$")
 
 
 @app.post("/api/login/start")
@@ -166,8 +185,83 @@ async def version():
 
 @app.get("/api/friends")
 async def friends(authorization: str = Header(default="")):
-    user, _ = await auth(authorization)
+    user, _ = await auth_any(authorization)
     return {"friends": [f["nick"] for f in await db.list_friends(user["telegram_id"])]}
+
+
+@app.get("/api/friends/state")
+async def friends_state(authorization: str = Header(default="")):
+    """Full friends list with online status + incoming friend requests for Launcher & Game."""
+    user, _ = await auth_any(authorization)
+    uid = user["telegram_id"]
+    online_rows = await db.online_friends(uid)
+    online_ids = {r["telegram_id"] for r in online_rows}
+    all_friends = await db.list_friends(uid)
+    items = []
+    for f in all_friends:
+        fid = f["telegram_id"]
+        is_on = fid in online_ids
+        entry = _minecraft_names.get(fid)
+        mc_nick = entry[1] if (is_on and entry and entry[1]) else ""
+        items.append({"nick": f["nick"], "online": is_on, "mc_nick": mc_nick})
+    reqs = [r["nick"] for r in await db.incoming_requests(uid)]
+    return {"friends": items, "requests": reqs}
+
+
+@app.post("/api/friends/request")
+async def friends_request(request: Request, nick: str = "", authorization: str = Header(default="")):
+    limit("fadd:" + ip(request), 20)
+    user, _ = await auth_any(authorization)
+    target_nick = nick.strip()
+    if not target_nick or len(target_nick) > 32:
+        raise HTTPException(status_code=400, detail="Укажи корректный ник")
+    other = await db.get_user_by_nick(target_nick)
+    if other is None:
+        raise HTTPException(status_code=404, detail="Пользователь с таким ником не найден")
+    uid, oid = user["telegram_id"], other["telegram_id"]
+    if uid == oid:
+        raise HTTPException(status_code=400, detail="Нельзя добавить самого себя")
+    if await db.are_friends(uid, oid):
+        return {"ok": True, "status": "already_friends", "message": f"{other['nick']} уже в друзьях"}
+    if await db.has_request(oid, uid):
+        await db.make_friends(uid, oid)
+        return {"ok": True, "status": "accepted", "message": f"{other['nick']} добавлен в друзья!"}
+    if await db.has_request(uid, oid):
+        return {"ok": True, "status": "already_sent", "message": "Заявка уже отправлена"}
+    await db.add_request(uid, oid)
+    return {"ok": True, "status": "sent", "message": f"Заявка отправлена игроку {other['nick']}"}
+
+
+@app.post("/api/friends/accept")
+async def friends_accept(nick: str = "", authorization: str = Header(default="")):
+    user, _ = await auth_any(authorization)
+    other = await db.get_user_by_nick(nick.strip())
+    if other is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if not await db.has_request(other["telegram_id"], user["telegram_id"]):
+        raise HTTPException(status_code=404, detail="Заявка не найдена")
+    await db.make_friends(user["telegram_id"], other["telegram_id"])
+    return {"ok": True, "message": f"{other['nick']} теперь в друзьях"}
+
+
+@app.post("/api/friends/decline")
+async def friends_decline(nick: str = "", authorization: str = Header(default="")):
+    user, _ = await auth_any(authorization)
+    other = await db.get_user_by_nick(nick.strip())
+    if other is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    await db.drop_request(other["telegram_id"], user["telegram_id"])
+    return {"ok": True, "message": "Заявка отклонена"}
+
+
+@app.post("/api/friends/remove")
+async def friends_remove(nick: str = "", authorization: str = Header(default="")):
+    user, _ = await auth_any(authorization)
+    other = await db.get_user_by_nick(nick.strip())
+    if other is None:
+        raise HTTPException(status_code=404, detail="Пользователь не найден")
+    await db.remove_friends(user["telegram_id"], other["telegram_id"])
+    return {"ok": True, "message": f"{other['nick']} удалён из друзей"}
 
 
 @app.get("/api/cloud/configs")
@@ -184,17 +278,20 @@ _chat_sent = {}
 
 @app.get("/api/chat/poll")
 async def chat_poll(after: int = 0, authorization: str = Header(default="")):
-    await auth(authorization)
+    await auth_any(authorization)
     return {"messages": [m for m in _chat_messages if m["id"] > after]}
 
 
 @app.post("/api/chat/send")
 async def chat_send(text: str, authorization: str = Header(default="")):
     global _chat_id
-    user, _ = await auth(authorization)
+    user, _ = await auth_any(authorization)
     text = text.strip()
-    if not text or len(text) > 120 or any(ord(c) < 32 or ord(c) == 127 or c == "\u00a7" for c in text):
-        raise HTTPException(status_code=400, detail="invalid message")
+    if not text or len(text) > 300 or not _CHAT_RE.fullmatch(text):
+        raise HTTPException(
+            status_code=400,
+            detail="Допустимы только RU/EN буквы, цифры и символы (макс. 300)",
+        )
     now = time.monotonic()
     uid = user["telegram_id"]
     if now - _chat_sent.get(uid, -10) < 2:
