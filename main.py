@@ -21,6 +21,7 @@ async def main() -> None:
     dp.include_router(bot_handlers.router)
     await bot.set_my_commands([BotCommand(command="start", description="Menu"),
                                BotCommand(command="login", description="Log in to the game: /login code"),
+                               BotCommand(command="key", description="Activate Beta key: /key CODE"),
                                BotCommand(command="admin", description="Admin panel (admins only)")])
     server = uvicorn.Server(uvicorn.Config(api.app, host=config.API_HOST, port=config.API_PORT, log_level="info"))
     # the bot (long polling, needs no open port), API, 12h Telegram backup and GitHub DB sync run in one process
