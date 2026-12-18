@@ -23,6 +23,7 @@ TEXTS = {
         "btn_account": "Мой аккаунт",
         "btn_friends": "Друзья",
         "btn_buy_beta": "Купить Beta",
+        "btn_redeem_key": "🔑 Активировать ключ",
         "btn_lang": "🌐 Язык: Русский",
         "btn_admin": "Админ-панель",
         "btn_back": "Назад",
@@ -49,6 +50,14 @@ TEXTS = {
         "buy_beta": "Чтобы купить Beta доступ, отправьте @sanek_krut или @kypil_mopsa любой подарок за 100 звёзд "
                     "(обязательно перед покупкой напишите в лс) и вам выдадут статус Beta.",
         "account": "👤 Аккаунт\nНик: {nick}\nTelegram ID: {tid}\nBeta: {beta}\nРоль: {role}",
+        "ask_key": "🔑 Отправьте ключ активации Beta (например `NV-XXXX-XXXX-XXXX`).\nЕсли у вас уже есть активная подписка Beta, срок просуммируется.",
+        "key_usage": "Использование: /key NV-XXXX-XXXX-XXXX",
+        "key_ok_days": "✅ Ключ активирован! Вам выдана подписка Beta на {days} дн.\nАктивна до: {until}",
+        "key_ok_forever": "✅ Ключ активирован! Вам выдана подписка Beta навсегда!",
+        "key_invalid": "❌ Ключ не найден. Проверьте правильность ввода.",
+        "key_exhausted": "❌ У этого ключа закончились активации.",
+        "key_already_used": "❌ Вы уже активировали этот ключ ранее.",
+        "key_already_forever": "ℹ У вас уже есть подписка Beta навсегда — ключ не был потрачен.",
     },
     "en": {
         "pick_lang": "Выберите язык / Choose your language:",
@@ -74,6 +83,7 @@ TEXTS = {
         "btn_account": "My account",
         "btn_friends": "Friends",
         "btn_buy_beta": "Buy Beta",
+        "btn_redeem_key": "🔑 Activate key",
         "btn_lang": "🌐 Language: English",
         "btn_admin": "Admin panel",
         "btn_back": "Back",
@@ -100,6 +110,14 @@ TEXTS = {
         "buy_beta": "To buy Beta access, send @sanek_krut or @kypil_mopsa any gift worth 100 stars "
                     "(write to them in private messages before buying) and you will get the Beta status.",
         "account": "👤 Account\nNickname: {nick}\nTelegram ID: {tid}\nBeta: {beta}\nRole: {role}",
+        "ask_key": "🔑 Send your Beta activation key (e.g. `NV-XXXX-XXXX-XXXX`).\nIf you already have an active Beta subscription, the time will be added on top.",
+        "key_usage": "Usage: /key NV-XXXX-XXXX-XXXX",
+        "key_ok_days": "✅ Key activated! You received Beta for {days} days.\nActive until: {until}",
+        "key_ok_forever": "✅ Key activated! You received Beta forever!",
+        "key_invalid": "❌ Key not found. Please check it and try again.",
+        "key_exhausted": "❌ This key has no activations left.",
+        "key_already_used": "❌ You have already activated this key.",
+        "key_already_forever": "ℹ You already have Beta forever — the key was not spent.",
     },
 }
 
