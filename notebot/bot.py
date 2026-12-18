@@ -27,6 +27,10 @@ class Reg(StatesGroup):
     confirm = State()
 
 
+class Redeem(StatesGroup):
+    key = State()
+
+
 class BanMiddleware(BaseMiddleware):
     """A banned account can not use the bot at all."""
 
@@ -51,7 +55,8 @@ def main_menu(lang: str, row, active_session: bool = False, active_launcher: boo
         [link("btn_download", config.DOWNLOAD_URL, "dl")],
         [link("btn_support", config.SUPPORT_URL, "soon")],
         [btn(t(lang, "btn_account"), "acc"), btn(t(lang, "btn_friends"), "fr")],
-        [btn(t(lang, "btn_buy_beta"), "beta"), btn(t(lang, "btn_lang"), "toggle_lang")],
+        [btn(t(lang, "btn_buy_beta"), "beta"), btn(t(lang, "btn_redeem_key"), "redeem_key")],
+        [btn(t(lang, "btn_lang"), "toggle_lang")],
         [link("btn_channel", config.CHANNEL_URL, "soon"), link("btn_discord", config.DISCORD_URL, "soon")],
     ]
     if active_session:
@@ -260,6 +265,76 @@ async def buy_beta(call: CallbackQuery):
     lang = user["lang"] if user else "en"
     await call.message.edit_text(t(lang, "buy_beta"), reply_markup=kb([btn(t(lang, "btn_back"), "menu")]))
     await call.answer()
+
+
+# ---------------------------------------------------------------- Beta key activation (everyone)
+
+async def _process_key_redeem(message: Message, user, raw_key: str) -> None:
+    lang = user["lang"]
+    if too_many_attempts(message.from_user.id):
+        await message.answer(t(lang, "too_fast"))
+        return
+    status, days, new_end = await db.redeem_beta_key(raw_key, message.from_user.id)
+    back = kb([btn(t(lang, "btn_back"), "menu")])
+    if status == "ok":
+        if days <= 0 or new_end >= config.FOREVER - 1:
+            await message.answer(t(lang, "key_ok_forever"), reply_markup=back)
+        else:
+            await message.answer(t(lang, "key_ok_days", days=days, until=fmt_date(new_end)), reply_markup=back)
+    elif status == "exhausted":
+        await message.answer(t(lang, "key_exhausted"), reply_markup=back)
+    elif status == "already_used":
+        await message.answer(t(lang, "key_already_used"), reply_markup=back)
+    elif status == "already_forever":
+        await message.answer(t(lang, "key_already_forever"), reply_markup=back)
+    elif status == "banned":
+        await message.answer(t(lang, "banned", until=fmt_date(user["banned_until"])))
+    else:
+        await message.answer(t(lang, "key_invalid"), reply_markup=back)
+
+
+@router.callback_query(F.data == "redeem_key")
+async def redeem_key_start(call: CallbackQuery, state: FSMContext):
+    user = await db.get_user(call.from_user.id)
+    if not user:
+        await call.answer()
+        return
+    lang = user["lang"]
+    await state.set_state(Redeem.key)
+    await call.message.edit_text(
+        t(lang, "ask_key"),
+        reply_markup=kb([btn(t(lang, "btn_back"), "menu")]),
+    )
+    await call.answer()
+
+
+@router.message(Redeem.key, F.text)
+async def redeem_key_input(message: Message, state: FSMContext):
+    user = await db.get_user(message.from_user.id)
+    if not user:
+        await state.clear()
+        await message.answer(t("en", "need_account"))
+        return
+    raw = message.text.strip()
+    if raw.startswith("/"):
+        await state.clear()
+        return
+    await state.clear()
+    await _process_key_redeem(message, user, raw)
+
+
+@router.message(Command("key", "redeem"))
+async def redeem_key_cmd(message: Message, command: CommandObject, state: FSMContext):
+    await state.clear()
+    user = await db.get_user(message.from_user.id)
+    if not user:
+        await message.answer(t("en", "need_account"))
+        return
+    code = (command.args or "").strip()
+    if not code:
+        await message.answer(t(user["lang"], "key_usage"))
+        return
+    await _process_key_redeem(message, user, code)
 
 
 # ---------------------------------------------------------------- /login code
