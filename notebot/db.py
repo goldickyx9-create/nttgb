@@ -70,6 +70,20 @@ CREATE TABLE IF NOT EXISTS purchases (
     bought_at   INTEGER NOT NULL,
     PRIMARY KEY (telegram_id, item)
 );
+CREATE TABLE IF NOT EXISTS beta_keys (
+    key_code    TEXT PRIMARY KEY,
+    days        INTEGER NOT NULL,         -- >0 = days, 0 = forever
+    max_uses    INTEGER NOT NULL DEFAULT 1,
+    used_count  INTEGER NOT NULL DEFAULT 0,
+    created_by  INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS beta_key_uses (
+    key_code    TEXT NOT NULL,
+    telegram_id INTEGER NOT NULL,
+    used_at     INTEGER NOT NULL,
+    PRIMARY KEY (key_code, telegram_id)
+);
 """
 
 
@@ -175,20 +189,127 @@ async def unban(telegram_id: int) -> None:
     gh_sync.mark_dirty()
 
 
-async def give_beta(telegram_id: int) -> None:
-    """+3 months (counted from the end of the current subscription when it is still active)."""
+async def give_beta(telegram_id: int, days: int | None = None, forever: bool = False) -> int:
+    """Grants Beta for `days` (default BETA_GRANT_DAYS) or forever (days == 0 or forever=True).
+    Adds onto the current active subscription when it is not already forever. Returns new beta_until."""
     row = await get_user(telegram_id)
     if not row:
-        return
+        return 0
     cur_end = row["beta_until"] or 0
     if cur_end >= FOREVER:
-        return
-    start = max(_now(), cur_end)
+        return FOREVER
+    if forever or (days is not None and days <= 0):
+        new_end = FOREVER
+    else:
+        grant_days = BETA_GRANT_DAYS if days is None else days
+        start = max(_now(), cur_end)
+        new_end = start + grant_days * 86400
     async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE users SET beta_until = ? WHERE telegram_id = ?",
-                         (start + BETA_GRANT_DAYS * 86400, telegram_id))
+        await db.execute("UPDATE users SET beta_until = ? WHERE telegram_id = ?", (new_end, telegram_id))
         await db.commit()
     gh_sync.mark_dirty()
+    return new_end
+
+
+# ---------------------------------------------------------------- beta keys
+
+_KEY_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _gen_key_code() -> str:
+    def chunk() -> str:
+        return "".join(secrets.choice(_KEY_ALPHABET) for _ in range(4))
+    return f"NV-{chunk()}-{chunk()}-{chunk()}"
+
+
+async def create_beta_keys(days: int, max_uses: int, count: int, created_by: int) -> list[str]:
+    """Creates `count` unique Beta keys. days == 0 means forever."""
+    now = _now()
+    days = max(0, int(days))
+    max_uses = max(1, min(10000, int(max_uses)))
+    count = max(1, min(100, int(count)))
+    created: list[str] = []
+    async with aiosqlite.connect(DB_PATH) as db:
+        for _ in range(count):
+            for _attempt in range(30):
+                code = _gen_key_code()
+                cur = await db.execute("SELECT 1 FROM beta_keys WHERE key_code = ?", (code,))
+                if await cur.fetchone() is None:
+                    await db.execute(
+                        "INSERT INTO beta_keys (key_code, days, max_uses, used_count, created_by, created_at) "
+                        "VALUES (?, ?, ?, 0, ?, ?)",
+                        (code, days, max_uses, created_by, now))
+                    created.append(code)
+                    break
+        await db.commit()
+    gh_sync.mark_dirty()
+    return created
+
+
+async def list_beta_keys(limit: int = 30):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            "SELECT * FROM beta_keys ORDER BY created_at DESC LIMIT ?", (limit,))
+        return await cur.fetchall()
+
+
+async def delete_beta_key(key_code: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM beta_key_uses WHERE key_code = ?", (key_code,))
+        await db.execute("DELETE FROM beta_keys WHERE key_code = ?", (key_code,))
+        await db.commit()
+    gh_sync.mark_dirty()
+
+
+async def redeem_beta_key(key_code: str, telegram_id: int) -> tuple[str, int, int]:
+    """Activates a Beta key for telegram_id. Sums onto active Beta if present.
+    Returns (status, days, new_beta_until):
+      status in ('ok', 'invalid', 'exhausted', 'already_used', 'already_forever', 'banned')
+      days == 0 means forever."""
+    code = (key_code or "").strip().upper()
+    if not code:
+        return "invalid", 0, 0
+    now = _now()
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute("SELECT * FROM users WHERE telegram_id = ?", (telegram_id,))
+        user = await cur.fetchone()
+        if user is None:
+            return "invalid", 0, 0
+        if is_banned(user):
+            return "banned", 0, 0
+        cur = await db.execute("SELECT * FROM beta_keys WHERE key_code = ?", (code,))
+        k = await cur.fetchone()
+        if k is None:
+            return "invalid", 0, 0
+        if k["used_count"] >= k["max_uses"]:
+            return "exhausted", 0, 0
+        cur = await db.execute(
+            "SELECT 1 FROM beta_key_uses WHERE key_code = ? AND telegram_id = ?", (code, telegram_id))
+        if await cur.fetchone() is not None:
+            return "already_used", 0, 0
+        cur_end = user["beta_until"] or 0
+        if cur_end >= FOREVER:
+            return "already_forever", 0, FOREVER
+
+        days = int(k["days"])
+        if days <= 0:
+            new_end = FOREVER
+        else:
+            start = max(now, cur_end)
+            new_end = start + days * 86400
+
+        await db.execute(
+            "UPDATE beta_keys SET used_count = used_count + 1 WHERE key_code = ?", (code,))
+        await db.execute(
+            "INSERT INTO beta_key_uses (key_code, telegram_id, used_at) VALUES (?, ?, ?)",
+            (code, telegram_id, now))
+        await db.execute(
+            "UPDATE users SET beta_until = ? WHERE telegram_id = ?", (new_end, telegram_id))
+        await db.commit()
+    gh_sync.mark_dirty()
+    return "ok", days, new_end
 
 
 async def take_beta(telegram_id: int) -> None:
